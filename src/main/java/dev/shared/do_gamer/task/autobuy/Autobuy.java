@@ -1,6 +1,7 @@
 package dev.shared.do_gamer.task.autobuy;
 
 import java.io.IOException;
+import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.Map;
@@ -15,6 +16,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import dev.shared.do_gamer.task.autobuy.config.AutobuyConfig;
+import dev.shared.do_gamer.task.autobuy.config.AutobuyConfig.SpendingConfig;
 import dev.shared.do_gamer.utils.BackpageHelper;
 import eu.darkbot.api.PluginAPI;
 import eu.darkbot.api.config.ConfigSetting;
@@ -44,7 +46,7 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
     private static final String SPECIAL_PAGE = "Specials";
     private static final String AMMO_PAGE = "Ammo";
 
-    private AutobuyConfig config;
+    private volatile AutobuyConfig config;
     private final StatsAPI stats;
     private final BackpageHelper backpageHelper;
     private final Map<String, PageState> pages = new HashMap<>();
@@ -54,6 +56,9 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
     private State state = State.IDLE;
     private final Queue<PurchaseTask> purchaseQueue = new LinkedList<>();
     private final Map<String, Double> queuedCosts = new HashMap<>();
+    private DailyPurchaseBudget plannedBudget;
+    private DailyPurchaseBudget.Spending plannedSpending = DailyPurchaseBudget.Spending.EMPTY;
+    private boolean previewCycle;
 
     private int logFileCount = 0;
 
@@ -67,7 +72,11 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
 
     @Override
     public void setConfig(ConfigSetting<AutobuyConfig> object) {
-        this.config = object.getValue();
+        AutobuyConfig settings = object.getValue();
+        if (settings != null && settings.spending == null) {
+            settings.spending = new SpendingConfig();
+        }
+        this.config = settings;
     }
 
     @Override
@@ -263,7 +272,10 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
     private void tickPrepareQueue() {
         this.purchaseQueue.clear();
         this.queuedCosts.clear();
+        SpendingConfig spending = this.config.spending;
+        this.previewCycle = spending.dryRun;
         try {
+            this.loadDailyBudget(spending);
             this.pages.forEach((key, categoryState) -> {
                 if (categoryState.html == null) {
                     return;
@@ -287,12 +299,25 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
                         break;
                 }
             });
-        } catch (Exception e) {
+        } catch (IOException e) {
+            this.log("Could not read the daily budget: %s", e.getMessage());
+            this.handleError();
+            return;
+        } catch (RuntimeException e) {
             this.log("Could not process the shop data: %s", e.getMessage());
             this.handleError();
             return;
         }
         this.state = State.PURCHASING;
+    }
+
+    private void loadDailyBudget(SpendingConfig spending) throws IOException {
+        this.plannedBudget = null;
+        this.plannedSpending = DailyPurchaseBudget.Spending.EMPTY;
+        if (spending.dailyCredits > 0 || spending.dailyUridium > 0) {
+            this.plannedBudget = DailyPurchaseBudget.forAccount(this.backpageHelper.getInstance());
+            this.plannedSpending = this.plannedBudget.read(LocalDate.now());
+        }
     }
 
     /**
@@ -315,6 +340,20 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
         if (!this.validateFunds(task.shopItem, task.amount, cost, 0)) {
             return;
         }
+        if (this.config.spending.dryRun) {
+            this.logPreview(task.shopItem, task.amount, task.page, cost);
+            return;
+        }
+
+        try {
+            if (!this.reserveDailyCost(task.shopItem.currency, cost)) {
+                return;
+            }
+        } catch (IOException e) {
+            this.log("Could not reserve the daily budget: %s", e.getMessage());
+            this.handleError();
+            return;
+        }
 
         try {
             this.backpageHelper.purchaseShopItem(task.page, task.shopItem.category, task.shopItem.itemId, task.amount);
@@ -325,6 +364,23 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
             this.log("Could not purchase %s item %s x%,d: %s",
                     this.getLogPageName(task.page), task.shopItem.code, task.amount, e.getMessage());
         }
+    }
+
+    private boolean reserveDailyCost(String currency, double cost) throws IOException {
+        int limit = this.getDailyLimit(currency);
+        if (limit <= 0) {
+            return true;
+        }
+        DailyPurchaseBudget budget = DailyPurchaseBudget.forAccount(this.backpageHelper.getInstance());
+        if (this.plannedBudget != null && !this.plannedBudget.sameAccount(budget)) {
+            throw new IOException("the account changed after planning the purchase");
+        }
+        // A request can reach the shop even when its response is lost. Count it before sending.
+        if (cost <= limit && budget.reserve(LocalDate.now(), currency, (long) cost, limit)) {
+            return true;
+        }
+        this.log("Daily %s limit would be exceeded. Skipping order.", currency);
+        return false;
     }
 
     // -------------------------------------------------------------------------
@@ -494,7 +550,17 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
         if (!this.validateFunds(shopItem, amount, cost, queued)) {
             return;
         }
+        int dailyLimit = this.getDailyLimit(shopItem.currency);
+        if (dailyLimit > 0 && cost > dailyLimit - this.plannedSpending.used(shopItem.currency) - queued) {
+            this.log("Daily %s limit would be exceeded by %s x%,d. Skipping order.",
+                    shopItem.currency, shopItem.code, amount);
+            return;
+        }
         this.queuedCosts.put(shopItem.currency, queued + cost);
+        if (this.previewCycle) {
+            this.logPreview(shopItem, amount, page, cost);
+            return;
+        }
 
         this.log("Queued purchase for %s item %s x%,d.", this.getLogPageName(page), shopItem.code, amount);
 
@@ -528,6 +594,11 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
         this.purchaseQueue.clear();
         this.queuedCosts.clear();
         this.state = State.IDLE;
+    }
+
+    private void logPreview(ShopItem item, int amount, String page, double cost) {
+        this.log("Preview: would buy %s item %s x%,d for %,.0f %s.",
+                this.getLogPageName(page), item.code, amount, cost, item.currency);
     }
 
     /**
@@ -599,13 +670,17 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
      */
     private boolean validateFunds(ShopItem shopItem, int amount, double cost, double queued) {
         double balance;
+        SpendingConfig spending = this.config.spending;
+        int minimum;
 
         switch (shopItem.currency) {
             case "uridium":
                 balance = this.stats.getTotalUridium();
+                minimum = spending.minUridium;
                 break;
             case "credits":
                 balance = this.stats.getTotalCredits();
+                minimum = spending.minCredits;
                 break;
             default:
                 this.log("Unsupported currency '%s' for item %s. Skipping purchase.",
@@ -617,12 +692,17 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
             this.log("Invalid price for item %s. Skipping purchase.", shopItem.code);
             return false;
         }
-        if (balance - queued >= cost) {
+        if (balance - Math.max(minimum, 0) - queued >= cost) {
             return true;
         }
-        this.log("Not enough funds to buy item %s x%,d. Required: %,.0f %s.",
-                shopItem.code, amount, cost, shopItem.currency);
+        this.log("Not enough available funds to buy item %s x%,d for %,.0f %s (minimum balance: %,d).",
+                shopItem.code, amount, cost, shopItem.currency, Math.max(minimum, 0));
         return false;
+    }
+
+    private int getDailyLimit(String currency) {
+        SpendingConfig spending = this.config.spending;
+        return "credits".equals(currency) ? spending.dailyCredits : spending.dailyUridium;
     }
 
     /**

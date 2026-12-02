@@ -19,6 +19,30 @@ public final class AutobuyConfig {
     @Option("do_gamer.autobuy.ammo")
     public AmmoConfig ammo = new AmmoConfig();
 
+    @Option("do_gamer.autobuy.spending")
+    public SpendingConfig spending = new SpendingConfig();
+
+    public static class SpendingConfig {
+        @Option("do_gamer.autobuy.spending.dry_run")
+        public boolean dryRun;
+
+        @Option("do_gamer.autobuy.spending.min_credits")
+        @Number(min = 0, max = 2_000_000_000, step = 1)
+        public int minCredits;
+
+        @Option("do_gamer.autobuy.spending.min_uridium")
+        @Number(min = 0, max = 2_000_000_000, step = 1)
+        public int minUridium;
+
+        @Option("do_gamer.autobuy.spending.daily_credits")
+        @Number(min = 0, max = 2_000_000_000, step = 1)
+        public int dailyCredits;
+
+        @Option("do_gamer.autobuy.spending.daily_uridium")
+        @Number(min = 0, max = 2_000_000_000, step = 1)
+        public int dailyUridium;
+    }
+
     /**
      * Subclass for Booster configuration
      */
