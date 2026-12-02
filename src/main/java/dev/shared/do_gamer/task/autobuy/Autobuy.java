@@ -53,6 +53,7 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
 
     private State state = State.IDLE;
     private final Queue<PurchaseTask> purchaseQueue = new LinkedList<>();
+    private final Map<String, Double> queuedCosts = new HashMap<>();
 
     private int logFileCount = 0;
 
@@ -261,6 +262,7 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
      */
     private void tickPrepareQueue() {
         this.purchaseQueue.clear();
+        this.queuedCosts.clear();
         try {
             this.pages.forEach((key, categoryState) -> {
                 if (categoryState.html == null) {
@@ -309,10 +311,14 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
             return;
         }
 
+        double cost = this.calculateCost(task.shopItem.price, task.amount);
+        if (!this.validateFunds(task.shopItem, task.amount, cost, 0)) {
+            return;
+        }
+
         try {
             this.backpageHelper.purchaseShopItem(task.page, task.shopItem.category, task.shopItem.itemId, task.amount);
-            int cost = this.calculateCost(task.shopItem.price, task.amount);
-            this.log("Purchased %s item %s x%,d for %,d %s.",
+            this.log("Purchased %s item %s x%,d for %,.0f %s.",
                     this.getLogPageName(task.page), task.shopItem.code, task.amount, cost, task.shopItem.currency);
             this.delay.activate(5_000L); // Extra delay after purchase
         } catch (Exception e) {
@@ -477,19 +483,28 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
      * Validates funds and splits the total amount into max-batch sized tasks.
      */
     private void enqueuePurchase(ShopItem shopItem, int amount, String page) {
-        if (!this.validateFunds(shopItem, amount)) {
+        if (amount <= 0) {
             return;
         }
+        int batchSize = shopItem.maxAmount > 0 ? Math.min(amount, shopItem.maxAmount) : amount;
+        // The shop charges each batch separately, so round each batch's cost.
+        double cost = (amount / batchSize) * this.calculateCost(shopItem.price, batchSize)
+                + this.calculateCost(shopItem.price, amount % batchSize);
+        double queued = this.queuedCosts.getOrDefault(shopItem.currency, 0.0);
+        if (!this.validateFunds(shopItem, amount, cost, queued)) {
+            return;
+        }
+        this.queuedCosts.put(shopItem.currency, queued + cost);
 
         this.log("Queued purchase for %s item %s x%,d.", this.getLogPageName(page), shopItem.code, amount);
 
         int remaining = amount;
-        if (shopItem.maxAmount > 0 && amount > shopItem.maxAmount) {
+        if (amount > batchSize) {
             this.log("Splitting purchase for %s item %s: total x%,d, batch size x%,d.",
-                    this.getLogPageName(page), shopItem.code, amount, shopItem.maxAmount);
+                    this.getLogPageName(page), shopItem.code, amount, batchSize);
         }
         while (remaining > 0) {
-            int batch = shopItem.maxAmount > 0 ? Math.min(remaining, shopItem.maxAmount) : remaining;
+            int batch = Math.min(remaining, batchSize);
             this.purchaseQueue.add(new PurchaseTask(shopItem, batch, page));
             remaining -= batch;
         }
@@ -511,6 +526,7 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
             categoryState.pending = false;
         });
         this.purchaseQueue.clear();
+        this.queuedCosts.clear();
         this.state = State.IDLE;
     }
 
@@ -574,23 +590,22 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
      * Calculates the total cost for purchasing the given amount at the given price,
      * rounding up to the nearest whole unit.
      */
-    private int calculateCost(double price, int amount) {
-        return (int) Math.ceil(price * amount);
+    private double calculateCost(double price, int amount) {
+        return Math.ceil(price * amount);
     }
 
     /**
      * Checks whether the player has enough credits or uridium for the purchase.
      */
-    private boolean validateFunds(ShopItem shopItem, int amount) {
-        int cost = this.calculateCost(shopItem.price, amount);
-        boolean hasEnough;
+    private boolean validateFunds(ShopItem shopItem, int amount, double cost, double queued) {
+        double balance;
 
         switch (shopItem.currency) {
             case "uridium":
-                hasEnough = this.stats.getTotalUridium() >= cost;
+                balance = this.stats.getTotalUridium();
                 break;
             case "credits":
-                hasEnough = this.stats.getTotalCredits() >= cost;
+                balance = this.stats.getTotalCredits();
                 break;
             default:
                 this.log("Unsupported currency '%s' for item %s. Skipping purchase.",
@@ -598,11 +613,16 @@ public final class Autobuy implements Task, Configurable<AutobuyConfig> {
                 return false;
         }
 
-        if (!hasEnough) {
-            this.log("Not enough funds to buy item %s x%,d. Required: %,d %s.",
-                    shopItem.code, amount, cost, shopItem.currency);
+        if (!Double.isFinite(cost) || shopItem.price < 0) {
+            this.log("Invalid price for item %s. Skipping purchase.", shopItem.code);
+            return false;
         }
-        return hasEnough;
+        if (balance - queued >= cost) {
+            return true;
+        }
+        this.log("Not enough funds to buy item %s x%,d. Required: %,.0f %s.",
+                shopItem.code, amount, cost, shopItem.currency);
+        return false;
     }
 
     /**

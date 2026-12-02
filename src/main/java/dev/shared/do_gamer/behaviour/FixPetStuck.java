@@ -93,6 +93,9 @@ public class FixPetStuck implements Behavior, Configurable<FixPetStuckConfig> {
                 this.tickReloading(resumed);
                 break;
             default:
+                if (resumed) {
+                    this.stuckSince = -1L;
+                }
                 this.monitorPet();
                 break;
         }
@@ -100,6 +103,7 @@ public class FixPetStuck implements Behavior, Configurable<FixPetStuckConfig> {
 
     @Override
     public void onStoppedBehavior() {
+        this.stuckSince = -1L;
         if (!this.bot.isRunning()) {
             this.cancel(); // Bot was stopped by the user
         } else if (this.state == State.RELOADING) {
@@ -123,16 +127,9 @@ public class FixPetStuck implements Behavior, Configurable<FixPetStuckConfig> {
      * Monitors the PET status and starts the reload when it gets stuck.
      */
     private void monitorPet() {
-        if (this.isInGracePeriod() || !this.petGearHelper.isEnabled()) {
-            return; // Just reloaded or PET is disabled, nothing to monitor
-        }
-
-        if (!this.isInCombat() && !this.isCollecting()) {
-            return; // Not in combat or collecting, no need to monitor PET
-        }
-
-        if (this.petGearHelper.isActive()) {
-            this.stuckSince = -1L; // PET is functioning properly, reset the timer
+        if (this.isInGracePeriod() || !this.petGearHelper.isEnabled()
+                || (!this.isInCombat() && !this.isCollecting()) || this.petGearHelper.isActive()) {
+            this.stuckSince = -1L;
             return;
         }
 
@@ -253,6 +250,7 @@ public class FixPetStuck implements Behavior, Configurable<FixPetStuckConfig> {
      */
     private void cancel() {
         this.restorePet();
+        this.stuckSince = -1L;
         if (this.state != State.MONITORING) {
             this.reset();
         }

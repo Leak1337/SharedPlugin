@@ -70,6 +70,11 @@ public final class GateBuilder {
             return false; // Not buildable gate
         }
 
+        if (this.state != BuildState.EXIT && CaptchaBoxDetector.hasCaptchaBoxes(this.module.entities)) {
+            this.globalTimer.disarm();
+            return true;
+        }
+
         if (this.handleGlobalTimeout() || this.spinTimer.isActive()) {
             return true; // In timeout period, skip building
         }
