@@ -4,6 +4,8 @@ This plugin has been created to make it easier for any developer who wants to im
 
 This repository will always be open source and unlicensed.
 
+**Repository reference:** [Leak1337/SharedPlugin](https://github.com/Leak1337/SharedPlugin). If you have permission to reuse code sourced here, link back to this repository. This reference does not change any contributor rights or third-party terms.
+
 We will seek to implement CI/CD in the repository so that developers have a good user experience and many of the tasks are automated.
 
 ## Current features
